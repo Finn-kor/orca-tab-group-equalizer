@@ -1,0 +1,347 @@
+diff --git a/src/renderer/src/components/tab-group/TabGroupSplitNodeTree.tsx b/src/renderer/src/components/tab-group/TabGroupSplitNodeTree.tsx
+index 5d85426706743c7ce0ed1f71d66532498ea941d8..f3b39a84de8301d89a5a8b252a7790423dc0f289 100644
+--- a/src/renderer/src/components/tab-group/TabGroupSplitNodeTree.tsx
++++ b/src/renderer/src/components/tab-group/TabGroupSplitNodeTree.tsx
+@@ -1,5 +1,6 @@
+ import type { TabGroupLayoutNode } from '../../../../shared/workspace-layout/tab-groups/tab-types'
+ import TabGroupPanel from './TabGroupPanel'
++import { resetTabGroupDivider } from './tab-group-divider-reset'
+ import {
+   ALL_OUTER_EDGES,
+   resolveTabGroupEdgesById,
+@@ -82,6 +83,12 @@ function SplitNode({
+ 
+   return (
+     <div
++      data-tab-group-split-path={nodePath}
++      onDoubleClick={
++        nodePath === '' && isWorktreeActive && !isTabDragActive
++          ? (event) => resetTabGroupDivider(event, worktreeId, node)
++          : undefined
++      }
+       className="flex flex-1 min-w-0 min-h-0 overflow-hidden"
+       style={{ flexDirection: isHorizontal ? 'row' : 'column' }}
+     >
+diff --git a/src/renderer/src/components/tab-group/tab-group-divider-reset.ts b/src/renderer/src/components/tab-group/tab-group-divider-reset.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7fff429dfaaa64c7e0bbf95be9ebab998d63235
+--- /dev/null
++++ b/src/renderer/src/components/tab-group/tab-group-divider-reset.ts
+@@ -0,0 +1,36 @@
++import type { MouseEvent } from 'react'
++import type { TabGroupLayoutNode } from '#shared/workspace-layout/tab-groups/tab-types'
++import { useAppStore } from '@/store/index'
++import { appStoreActions } from '@/store/actions'
++import { sendLayoutCommandToOwner } from '@/runtime/workspace-layout/commands/layout-owner-command'
++import { tabGroupSashReset } from './tab-group-sash-reset'
++
++export function resetTabGroupDivider(
++  event: MouseEvent<HTMLDivElement>,
++  worktreeId: string,
++  layout: TabGroupLayoutNode
++): void {
++  if (event.button !== 0) {
++    return
++  }
++  const ratios = tabGroupSashReset(
++    event.currentTarget,
++    event.target,
++    event.clientX,
++    event.clientY,
++    layout
++  )
++  if (!ratios.length || useAppStore.getState().layoutByWorktree[worktreeId] !== layout) {
++    return
++  }
++  appStoreActions.setTabGroupSplitRatio(worktreeId, { layout, ratios })
++  if (useAppStore.getState().layoutByWorktree[worktreeId] === layout) {
++    return
++  }
++  const keep = (): void => {}
++  sendLayoutCommandToOwner(
++    worktreeId,
++    { type: 'setGroupRatios', ratios },
++    { apply: keep, asToday: keep, drawn: true }
++  )
++}
+diff --git a/src/renderer/src/components/tab-group/tab-group-sash-reset.ts b/src/renderer/src/components/tab-group/tab-group-sash-reset.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb7a2686b8f07237fb60e13feed5f69f545a5ef2
+--- /dev/null
++++ b/src/renderer/src/components/tab-group/tab-group-sash-reset.ts
+@@ -0,0 +1,178 @@
++import type { TabGroupLayoutNode } from '#shared/workspace-layout/tab-groups/tab-types'
++import {
++  splitRatioIntentAt,
++  type SplitRatioIntent
++} from '#shared/workspace-layout/tab-groups/split-ratio-intents'
++
++type Split = Extract<TabGroupLayoutNode, { type: 'split' }>
++type Divider = { path: string; node: Split; rect: DOMRect; container: HTMLElement }
++const groupRoot = '[data-tab-group-split-path=""]'
++const sash = '.tab-group-split-resize-handle.is-gutter'
++const cornerRadius = 4
++
++function childPath(path: string, side: 'first' | 'second'): string {
++  return path ? `${path}.${side}` : side
++}
++
++function splitAt(node: TabGroupLayoutNode, path: string): Split | undefined {
++  for (const part of path ? path.split('.') : []) {
++    if (node.type !== 'split' || (part !== 'first' && part !== 'second')) {
++      return
++    }
++    node = node[part]
++  }
++  return node.type === 'split' ? node : undefined
++}
++
++function isSimplePair(node: TabGroupLayoutNode): node is Split {
++  return node.type === 'split' && node.first.type === 'leaf' && node.second.type === 'leaf'
++}
++
++function linkedPair(dividers: Map<string, Divider>): [Divider, Divider] | undefined {
++  const outer = dividers.get('')
++  const a = dividers.get('first')
++  const b = dividers.get('second')
++  if (!outer || !a || !b || !isSimplePair(a.node) || !isSimplePair(b.node)) {
++    return
++  }
++  if (a.node.direction !== b.node.direction || a.node.direction === outer.node.direction) {
++    return
++  }
++  const axis = a.node.direction === 'horizontal' ? 'left' : 'top'
++  return Math.round(a.rect[axis]) === Math.round(b.rect[axis]) ? [a, b] : undefined
++}
++
++function nearDivider(rect: DOMRect, x: number, y: number): boolean {
++  return (
++    x >= rect.left - cornerRadius &&
++    x <= rect.right + cornerRadius &&
++    y >= rect.top - cornerRadius &&
++    y <= rect.bottom + cornerRadius
++  )
++}
++
++/** Orca nests binary splits even when VS Code would put the panes in one SplitView. */
++function distributeRun(
++  run: Divider,
++  dividers: Map<string, Divider>,
++  layout: TabGroupLayoutNode,
++  intents: SplitRatioIntent[]
++): void {
++  const dimension = run.node.direction === 'horizontal' ? 'width' : 'height'
++  const nodes = new Map<string, { units: number; gutter: number }>()
++  const measure = (node: TabGroupLayoutNode, path: string): { units: number; gutter: number } => {
++    if (node.type !== 'split' || node.direction !== run.node.direction) {
++      return { units: 1, gutter: 0 }
++    }
++    const first = measure(node.first, childPath(path, 'first'))
++    const second = measure(node.second, childPath(path, 'second'))
++    const result = {
++      units: first.units + second.units,
++      gutter: first.gutter + second.gutter + (dividers.get(path)?.rect[dimension] ?? 0)
++    }
++    nodes.set(path, result)
++    return result
++  }
++  const total = measure(run.node, run.path)
++  const space = run.container.getBoundingClientRect()[dimension] - total.gutter
++  if (space <= 0) {
++    return
++  }
++  // Let flex distribute subpixels instead of leaving the entire remainder in the last group.
++  const unit = space / total.units
++  const assign = (node: TabGroupLayoutNode, path: string): void => {
++    const size = nodes.get(path)
++    if (node.type !== 'split' || !size) {
++      return
++    }
++    const firstPath = childPath(path, 'first')
++    const secondPath = childPath(path, 'second')
++    const first = nodes.get(firstPath) ?? { units: 1, gutter: 0 }
++    const available = size.units * unit + size.gutter - (dividers.get(path)?.rect[dimension] ?? 0)
++    const ratio =
++      unit > 0 && available > 0
++        ? (first.units * unit + first.gutter) / available
++        : first.units / size.units
++    if (Math.abs(ratio - (node.ratio ?? 0.5)) > 1e-9) {
++      const intent = splitRatioIntentAt(layout, path, ratio)
++      if (intent) {
++        intents.push(intent)
++      }
++    }
++    assign(node.first, firstPath)
++    assign(node.second, secondPath)
++  }
++  assign(run.node, run.path)
++}
++
++export function tabGroupSashReset(
++  root: HTMLElement,
++  target: EventTarget | null,
++  x: number,
++  y: number,
++  layout: TabGroupLayoutNode
++): SplitRatioIntent[] {
++  if (!(target instanceof Element)) {
++    return []
++  }
++  const hit = target.closest(sash)
++  if (!hit || hit.closest(groupRoot) !== root) {
++    return []
++  }
++  const dividers = new Map<string, Divider>()
++  for (const handle of root.querySelectorAll<HTMLElement>(
++    `[data-tab-group-split-path] > ${sash}`
++  )) {
++    if (handle.closest(groupRoot) !== root) {
++      continue
++    }
++    const container = handle.parentElement
++    const path = container?.dataset.tabGroupSplitPath
++    if (!container || path === undefined) {
++      continue
++    }
++    const node = splitAt(layout, path)
++    if (node) {
++      dividers.set(path, { path, node, container, rect: handle.getBoundingClientRect() })
++    }
++  }
++  const path = hit.parentElement?.dataset.tabGroupSplitPath
++  const selected = path === undefined ? undefined : dividers.get(path)
++  if (!selected || selected.container !== hit.parentElement) {
++    return []
++  }
++  const selectedSashes = new Set([selected])
++  for (const divider of dividers.values()) {
++    if (
++      divider.node.direction !== selected.node.direction &&
++      nearDivider(divider.rect, x, y) &&
++      nearDivider(selected.rect, x, y)
++    ) {
++      selectedSashes.add(divider)
++    }
++  }
++  const linked = linkedPair(dividers)
++  if (linked && linked.some((divider) => selectedSashes.has(divider))) {
++    for (const divider of linked) {
++      selectedSashes.add(divider)
++    }
++  }
++  const runs = new Set<Divider>()
++  for (const divider of selectedSashes) {
++    let run = divider
++    while (run.path) {
++      const dot = run.path.lastIndexOf('.')
++      const parent = dividers.get(dot === -1 ? '' : run.path.slice(0, dot))
++      if (!parent || parent.node.direction !== run.node.direction) {
++        break
++      }
++      run = parent
++    }
++    runs.add(run)
++  }
++  const intents: SplitRatioIntent[] = []
++  for (const run of runs) {
++    distributeRun(run, dividers, layout, intents)
++  }
++  return intents
++}
+diff --git a/src/renderer/src/store/slices/tabs/tabs-slice-contract.ts b/src/renderer/src/store/slices/tabs/tabs-slice-contract.ts
+index ce546bcee145cfbd7ea95da762029126195c371c..d0c0b759ebc6670569e40eceffd5fc5e46041f06 100644
+--- a/src/renderer/src/store/slices/tabs/tabs-slice-contract.ts
++++ b/src/renderer/src/store/slices/tabs/tabs-slice-contract.ts
+@@ -1,3 +1,4 @@
++import type { SplitRatioIntent } from '#shared/workspace-layout/tab-groups/split-ratio-intents'
+ import type { AppState } from '../../types'
+ import type {
+   Tab,
+@@ -185,7 +186,12 @@ export type TabsSlice = {
+       splitDirection?: TabSplitDirection
+     }
+   ) => boolean
+-  setTabGroupSplitRatio: (worktreeId: string, nodePath: string, ratio: number) => void
++  setTabGroupSplitRatio: (
++    worktreeId: string,
++    ...change:
++      | [nodePath: string, ratio: number]
++      | [batch: { layout: TabGroupLayoutNode; ratios: readonly SplitRatioIntent[] }]
++  ) => void
+   /** Selects the hovered tab while a drag is in flight; restored from the drag-start snapshot. */
+   previewDragActiveTab: (args: {
+     worktreeId: string
+diff --git a/src/renderer/src/store/slices/tabs/tabs-split-ratio-actions.ts b/src/renderer/src/store/slices/tabs/tabs-split-ratio-actions.ts
+index d9622902b5d5ea0364c4de3628f291ab3876110f..0e64d06d929275354b6be058da56af3e917dfca1 100644
+--- a/src/renderer/src/store/slices/tabs/tabs-split-ratio-actions.ts
++++ b/src/renderer/src/store/slices/tabs/tabs-split-ratio-actions.ts
+@@ -1,40 +1,48 @@
++import { withGroupSplitRatios } from '#shared/workspace-layout/tab-groups/split-ratio-intents'
+ import type { TabGroupLayoutNode } from '../../../../../shared/workspace-layout/tab-groups/tab-types'
+ import type { TabsSlice } from './tabs-slice-contract'
+ import { updateSplitRatio } from '../../../../../shared/workspace-layout/tab-groups/tab-group-layout-tree'
+ import { replaceRecordEntries } from '../../record-transitions/keyed-record-transitions'
+ import type { AppStoreSet } from '../../types'
+ 
++function resizeOne(
++  currentLayout: TabGroupLayoutNode,
++  nodePath: string,
++  ratio: number
++): TabGroupLayoutNode {
++  // No-op ratios must preserve root identity to avoid waking every subscriber (STA-3328).
++  let targetNode: TabGroupLayoutNode | undefined = currentLayout
++  for (const segment of nodePath.length > 0 ? nodePath.split('.') : []) {
++    targetNode =
++      targetNode && targetNode.type === 'split' && (segment === 'first' || segment === 'second')
++        ? targetNode[segment]
++        : undefined
++  }
++  if (!targetNode || targetNode.type !== 'split' || (targetNode.ratio ?? 0.5) === ratio) {
++    return currentLayout
++  }
++  return updateSplitRatio(currentLayout, nodePath.length > 0 ? nodePath.split('.') : [], ratio)
++}
++
+ export function createTabsSplitRatioActions(
+   set: AppStoreSet
+ ): Pick<TabsSlice, 'setTabGroupSplitRatio'> {
+   return {
+-    setTabGroupSplitRatio: (worktreeId, nodePath, ratio) => {
++    setTabGroupSplitRatio: (worktreeId, ...change) => {
+       set((state) => {
+-        const currentLayout = state.layoutByWorktree[worktreeId]
+-        if (!currentLayout) {
++        const current = state.layoutByWorktree[worktreeId]
++        if (!current || (change.length === 1 && change[0].layout !== current)) {
+           return state
+         }
+-        // No-op ratios must preserve root identity to avoid waking every subscriber (STA-3328).
+-        let targetNode: TabGroupLayoutNode | undefined = currentLayout
+-        for (const segment of nodePath.length > 0 ? nodePath.split('.') : []) {
+-          targetNode =
+-            targetNode &&
+-            targetNode.type === 'split' &&
+-            (segment === 'first' || segment === 'second')
+-              ? targetNode[segment]
+-              : undefined
+-        }
+-        if (!targetNode || targetNode.type !== 'split' || (targetNode.ratio ?? 0.5) === ratio) {
++        const next =
++          change.length === 1
++            ? withGroupSplitRatios(current, change[0].ratios)
++            : resizeOne(current, ...change)
++        if (!next || next === current) {
+           return state
+         }
+         return {
+-          // Why: split ratios belong to the tab-group model (not transient UI), so persist them for restores and multi-step group ops.
+-          layoutByWorktree: replaceRecordEntries(state.layoutByWorktree, [
+-            [
+-              worktreeId,
+-              updateSplitRatio(currentLayout, nodePath.length > 0 ? nodePath.split('.') : [], ratio)
+-            ]
+-          ])
++          layoutByWorktree: replaceRecordEntries(state.layoutByWorktree, [[worktreeId, next]])
+         }
+       })
+     }
