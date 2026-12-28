@@ -2,7 +2,7 @@
   "name": "orca-tab-group-equalizer",
   "version": "0.1.0",
   "private": true,
-  "description": "Orca 탭 그룹의 경계선을 더블클릭해 같은 줄의 너비나 같은 열의 높이를 맞추는 비공식 소스 패치",
+  "description": "Orca에서 탭 그룹 사이의 선을 더블클릭하면 같은 줄의 너비나 같은 열의 높이가 맞춰집니다. 소스에서 실행하는 개발용 Orca를 위한 비공식 패치입니다.",
   "license": "MIT",
   "scripts": {
     "test": "node --test --test-concurrency=1 test/cli.test.mjs"
