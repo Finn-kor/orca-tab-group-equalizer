@@ -41,11 +41,12 @@ function requireState(condition, message) {
   if (!condition) throw new Error(message)
 }
 
-function git(cwd, args, input) {
+function git(cwd, args, input, env) {
   const options = ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.autocrlf=false']
   const result = spawnSync('git', [...options, ...args], {
     cwd,
     input,
+    env,
     encoding: 'utf8',
     windowsHide: true,
     timeout: 30000
@@ -164,7 +165,14 @@ function preview(root, ids, args, patch, applied) {
     for (const file of applied ? files : existingFiles) {
       copyFileSync(join(root, file), join(scratch.path, file))
     }
-    git(scratch.path, [...args, '-'], patch)
+    // 임시 경로가 다른 저장소 안에 있어도 복사한 파일을 기준으로 패치를 검사한다.
+    // 새 저장소의 설정이나 객체가 외부 경로에 기록되지 않도록 한다.
+    const env = { ...process.env }
+    for (const key of Object.keys(env)) {
+      if (/^GIT_(COMMON_DIR|OBJECT_DIRECTORY)$/i.test(key)) delete env[key]
+    }
+    git(scratch.path, ['init', '--quiet', '--template='], undefined, env)
+    git(scratch.path, [...args, '-'], patch, env)
     const expected = applied ? 'before' : 'after'
     requireState(
       files.every((file) => blobId(join(scratch.path, file)) === ids.get(file)[expected]),

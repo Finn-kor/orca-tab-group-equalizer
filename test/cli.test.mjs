@@ -4,6 +4,7 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -63,9 +64,11 @@ function fixture(t) {
   writeFileSync(bundle, patch)
   git('restore', '--source=HEAD', '--staged', '--worktree', '--', ...tracked, sash, divider)
 
+  const env = { ...process.env }
   function run(action, ok = true, target = repo) {
     const result = spawnSync(process.execPath, [cli, action, target], {
       cwd: base,
+      env,
       windowsHide: true,
       encoding: 'utf8',
       timeout: 20000
@@ -74,7 +77,7 @@ function fixture(t) {
     assert.equal(result.status, ok ? 0 : 1, result.stdout + result.stderr)
     return result.stdout + result.stderr
   }
-  return { repo, base, bundle, patch, git, read, write, run }
+  return { repo, base, bundle, patch, env, git, read, write, run }
 }
 
 test('검사와 중복 실행은 파일을 바꾸지 않고 복원은 기존 작업을 보존한다', (t) => {
@@ -96,6 +99,31 @@ test('검사와 중복 실행은 파일을 바꾸지 않고 복원은 기존 작
   for (const path of tracked) assert.equal(read(path), original)
   assert.equal(status(), before)
   assert.equal(read('notes.md'), '별도 변경\n')
+})
+
+test('임시 폴더가 다른 Git 저장소 안에 있어도 검사·적용·복원할 수 있다', (t) => {
+  const { base, env, git, read, run } = fixture(t)
+  const outer = join(base, '별도 저장소')
+  const temp = join(outer, '임시 폴더')
+  git('init', '-q', outer)
+  mkdirSync(temp)
+  Object.assign(env, { TMPDIR: temp, TEMP: temp, TMP: temp })
+  delete env.GIT_CEILING_DIRECTORIES
+
+  assert.match(run('check'), /원본 · 적용 가능/)
+  assert.equal(git('status', '--porcelain'), '')
+  assert.match(run('apply'), /적용 완료/)
+  assert.match(run('check'), /적용됨 · 복원 가능/)
+  for (const path of tracked) assert.equal(read(path), modified)
+  assert.equal(read(sash), 'export const sash = 1\n')
+  assert.equal(read(divider), 'export const divider = 1\n')
+  assert.match(run('revert'), /복원 완료/)
+  assert.match(run('check'), /원본 · 적용 가능/)
+  for (const path of tracked) assert.equal(read(path), original)
+  for (const path of [sash, divider]) assert.throws(() => read(path), { code: 'ENOENT' })
+  assert.equal(git('status', '--porcelain'), '')
+  assert.equal(git('-C', outer, 'status', '--porcelain'), '')
+  assert.deepEqual(readdirSync(temp), [])
 })
 
 test('적용 전 수정, 부분 적용, 스테이징된 대상은 보존한다', (t) => {
@@ -153,7 +181,7 @@ test('대상 밖을 바꾸는 패치는 한 파일도 쓰기 전에 거부한다
 test('본문이 손상돼 Git이 예측한 결과와 다른 패치는 적용 전에 거부한다', (t) => {
   const { bundle, patch, read, run } = fixture(t)
   writeFileSync(bundle, patch.replace('+export const sash = 1', '+export const sash = 7'))
-  run('apply', false)
+  assert.match(run('apply', false), /패치 본문과 예상 결과가 다릅니다/)
   for (const path of tracked) assert.equal(read(path), original)
   assert.throws(() => read(sash), { code: 'ENOENT' })
 })
