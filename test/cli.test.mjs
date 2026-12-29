@@ -79,9 +79,9 @@ function fixture(t) {
   git('restore', '--source=HEAD', '--staged', '--worktree', '--', ...tracked, sash, divider)
 
   const env = { ...process.env }
-  function diagnose(target = repo) {
+  function diagnose(target = repo, cwd = base) {
     const result = spawnSync(process.execPath, [cli, 'doctor', target], {
-      cwd: base, env, windowsHide: true, encoding: 'utf8', timeout: Number(testLimit)
+      cwd, env, windowsHide: true, encoding: 'utf8', timeout: Number(testLimit)
     })
     assert.ifError(result.error)
     return { code: result.status, output: result.stdout + result.stderr }
@@ -167,6 +167,11 @@ test('첫 준비와 기존 소스를 구분하고 잘못된 폴더를 덮어쓰�
   const first = diagnose(missing)
   assert.equal(first.code, 2, first.output)
   assert.match(first.output, /처음 준비/)
+  assert.match(first.output, /git clone -c core\.autocrlf=false --depth 1 --branch v1\.4\.324 --progress/)
+  assert.doesNotMatch(first.output, /^git clone .*orca\.git$/m)
+  const standard = diagnose('../orca', repo)
+  assert.match(standard.output, /^git clone .*orca\.git \.\.\/orca$/m)
+  assert.throws(() => readdirSync(join(base, 'orca')), { code: 'ENOENT' })
   assert.throws(() => readdirSync(missing), { code: 'ENOENT' })
   mkdirSync(missing)
   assert.match(diagnose(missing).output, /빈 폴더/)
@@ -178,6 +183,7 @@ test('첫 준비와 기존 소스를 구분하고 잘못된 폴더를 덮어쓰�
   assert.ok(before.output.includes(repo))
   assert.match(before.output, /원본 · 적용 가능/)
   assert.match(before.output, /다시 받을 필요가 없습니다/)
+  assert.doesNotMatch(before.output, /git clone/)
   assert.equal(git('status', '--porcelain'), '')
   run('apply')
   const after = diagnose()
@@ -189,6 +195,33 @@ test('첫 준비와 기존 소스를 구분하고 잘못된 폴더를 덮어쓰�
   assert.match(changed.output, /덮어쓰지 않습니다/)
   assert.doesNotMatch(changed.output, /재사용 후보/)
   assert.equal(read(tree), '사용자 편집')
+})
+
+test('doctor는 패치와 설치 준비 파일의 Git 원본과 스테이징을 각각 한 번만 조회한다', (t) => {
+  const { diagnose, base, env, write, git } = buildFixture(t)
+  env.GIT_TRACE2_EVENT = join(base, 'git-events.jsonl')
+  const first = diagnose()
+  assert.equal(first.code, 2, first.output)
+  assert.match(first.output, /원본 · 적용 가능/)
+  assert.equal(first.output.match(/설치 기록 없음/g)?.length, 2)
+  const calls = readFileSync(env.GIT_TRACE2_EVENT, 'utf8').trim().split('\n')
+    .map((line) => JSON.parse(line)).filter((event) => event.event === 'start')
+  for (const command of ['ls-tree', 'ls-files']) {
+    const reads = calls.filter(({ argv }) => argv.includes(command))
+    assert.equal(reads.length, 1, command)
+    const paths = reads[0].argv
+    assert.deepEqual(paths.slice(paths.indexOf('--') + 1).sort(), [
+      ...tracked, sash, divider, 'package.json', 'config/.bun-version',
+      'pnpm-lock.yaml', 'mobile/package.json', 'mobile/pnpm-lock.yaml'
+    ].sort())
+  }
+  write(tree, modified)
+  git('add', '--', tree)
+  write(tree, original)
+  const staged = diagnose()
+  assert.equal(staged.code, 1)
+  assert.match(staged.output, /스테이징/)
+  assert.doesNotMatch(staged.output, /설치 기록 없음|재사용 후보/)
 })
 
 function buildFixture(t) {
@@ -212,8 +245,39 @@ function buildFixture(t) {
   put('mobile/pnpm-lock.yaml', sourceLock)
   f.git('add', '--', 'config/.bun-version', 'package.json', 'pnpm-lock.yaml', 'mobile')
   f.git('commit', '-qm', '준비 상태 시험용 선언과 잠금 파일')
+  // 합성 저장소가 쓰는 CLI 사본에서만 기준 커밋을 바꾼다.
+  const fixtureCLI = join(f.base, 'orca-equalizer.mjs')
+  const pinned = readFileSync(fixtureCLI, 'utf8').replace(
+    "const releaseHead = 'd785a30f152398afcc3be6f59f7c3c41b3a38d4c'",
+    "const releaseHead = '" + f.git('rev-parse', 'HEAD').trim() + "'"
+  )
+  writeFileSync(fixtureCLI, pinned)
   return { ...f, put, lock, sourceLock }
 }
+
+test('첫 설치 안내는 설치 폴더가 없는 쪽만 표시하고 불완전한 기록은 먼저 확인하게 한다', (t) => {
+  const { diagnose, put, lock, repo } = buildFixture(t)
+  const plan = (output) => output.split('\n').filter((line) => line.startsWith('pnpm -C '))
+  const install = ' install --frozen-lockfile --prefer-offline --reporter=append-only'
+  const desktop = 'pnpm -C .' + install
+  const mobile = 'pnpm -C ./mobile' + install
+  const cold = diagnose()
+  assert.equal(cold.code, 2)
+  assert.deepEqual(plan(cold.output), [desktop, mobile])
+  assert.throws(() => readdirSync(join(repo, 'node_modules')), { code: 'ENOENT' })
+  assert.throws(() => readdirSync(join(repo, 'mobile/node_modules')), { code: 'ENOENT' })
+  put('mobile/node_modules/.pnpm/lock.yaml', lock)
+  assert.deepEqual(plan(diagnose().output), [])
+  put('mobile/node_modules/react-native-libsodium/package.json',
+    '{"name":"react-native-libsodium","version":"1.7.0"}')
+  const partial = diagnose()
+  assert.match(partial.output, /모바일.*재사용 후보/)
+  assert.deepEqual(plan(partial.output), [desktop])
+  put('node_modules/.modules.yaml', '기존 설치')
+  const unknown = diagnose()
+  assert.match(unknown.output, /본체.*확인 보류/)
+  assert.deepEqual(plan(unknown.output), [])
+})
 
 test('모바일 설치 기록은 본체와 따로 대조하며 잠금 변경과 부분 설치를 구분한다', (t) => {
   const { diagnose, put, lock, sourceLock, read, git } = buildFixture(t)
@@ -274,6 +338,8 @@ test('같은 패키지 버전이라도 Windows 모듈과 Electron 준비가 끝�
   const ready = diagnose()
   assert.match(ready.output, /본체.*재사용 후보/)
   assert.match(ready.output, /모바일.*설치 기록 없음/)
+  assert.match(ready.output, /^pnpm -C \.\/mobile install .*--prefer-offline/m)
+  assert.doesNotMatch(ready.output, /^pnpm -C \. install/m)
   assert.match(ready.output, /실제 빌드나 실행을 보장하지 않습니다/)
   assert.equal(read('node_modules/electron/dist/version'), '45.8.2')
   put('mobile/node_modules/.pnpm/lock.yaml', lock)
@@ -282,7 +348,9 @@ test('같은 패키지 버전이라도 Windows 모듈과 Electron 준비가 끝�
   const mobile = join('mobile', 'node_modules')
   const link = join(repo, mobile, 'react-native-libsodium')
   symlinkSync(join(repo, mobile, '.pnpm/demo/node_modules/react-native-libsodium'), link, 'junction')
-  assert.match(diagnose().output, /설치를 반복하지 않아도 됩니다/)
+  const both = diagnose()
+  assert.match(both.output, /설치를 반복하지 않아도 됩니다/)
+  assert.doesNotMatch(both.output, /pnpm -C /)
 })
 
 test('외부 설치 경로와 손상된 기록은 별도로 알리고 다른 구성 요소도 계속 검사한다', (t) => {
@@ -447,4 +515,89 @@ test('본문이 손상돼 Git이 예측한 결과와 다른 패치는 적용 전
   assert.match(run('apply', false), /패치 본문과 예상 결과가 다릅니다/)
   for (const path of tracked) assert.equal(read(path), original)
   assert.throws(() => read(sash), { code: 'ENOENT' })
+})
+
+test('준비 파일 5개는 CRLF 변환만 허용하고 혼합 줄끝과 사용자 편집을 보존한다', (t) => {
+  const { diagnose, read, write, git } = buildFixture(t)
+  const inputs = ['package.json', 'config/.bun-version', 'pnpm-lock.yaml', 'mobile/package.json', 'mobile/pnpm-lock.yaml']
+  const lf = new Map()
+  for (const name of inputs) {
+    let source = read(name)
+    if (!source.endsWith('\n')) {
+      source += '\n'
+      write(name, source)
+    }
+    lf.set(name, source)
+  }
+  git('add', '--', ...inputs)
+  git('commit', '-qm', 'LF 원본')
+  const index = git('ls-files', '--stage')
+  const crlf = (name) => lf.get(name).replaceAll('\n', '\r\n')
+  for (const name of inputs) {
+    write(name, crlf(name))
+    const one = diagnose()
+    assert.equal(one.code, 2)
+    assert.match(one.output, /줄바꿈/)
+    assert.doesNotMatch(one.output, /스테이징 변경/)
+    assert.equal(read(name), crlf(name))
+    write(name, lf.get(name))
+  }
+  for (const name of inputs) write(name, crlf(name))
+  const all = diagnose()
+  assert.equal(all.code, 2)
+  assert.equal(all.output.match(/설치 기록 없음/g)?.length, 2)
+  assert.equal(all.output.match(/줄바꿈/g)?.length, 5)
+  assert.equal(git('ls-files', '--stage'), index)
+  write(tree, original.replace('\n', '\r\n'))
+  const patchFile = diagnose()
+  assert.equal(patchFile.code, 1)
+  assert.match(patchFile.output, /덮어쓰지 않습니다/)
+  assert.equal(read(tree), original.replace('\n', '\r\n'))
+  write(tree, original)
+  const lock = 'pnpm-lock.yaml'
+  for (const bad of [
+    crlf(lock).replace('\r\n', '\n'), crlf(lock).replace('\r\n', '\r'),
+    '\ufeff' + crlf(lock), ' ' + crlf(lock), crlf(lock).trimEnd(), crlf(lock) + 'extra: 1\r\n'
+  ]) {
+    write(lock, bad)
+    assert.match(diagnose().output, /본체.*스테이징 변경/)
+    assert.equal(read(lock), bad)
+  }
+  git('add', '--', lock)
+  write(lock, crlf(lock))
+  assert.match(diagnose().output, /본체.*스테이징 변경/)
+})
+
+test('외부 공유 저장소는 확인 보류로 분리하고 확인할 수 있는 쪽은 계속 검사한다', (t) => {
+  for (const group of [[''], ['mobile/'], ['', 'mobile/']]) {
+    const { diagnose, base, repo, lock } = buildFixture(t)
+    const external = join(base, '공유 저장소')
+    mkdirSync(external)
+    writeFileSync(join(external, 'lock.yaml'), lock)
+    for (const dir of group) {
+      mkdirSync(join(repo, dir, 'node_modules'))
+      symlinkSync(external, join(repo, dir, 'node_modules/.pnpm'), process.platform === 'win32' ? 'junction' : 'dir')
+    }
+    const result = diagnose()
+    assert.equal(result.code, 2)
+    assert.equal(result.output.match(/외부 경로.*확인 보류/g)?.length, group.length)
+    assert.equal(result.output.match(/설치 기록 없음/g)?.length ?? 0, 2 - group.length)
+    assert.doesNotMatch(result.output, /재사용 후보로 판정/)
+    assert.doesNotMatch(result.output, /pnpm -C /)
+    assert.equal(readFileSync(join(external, 'lock.yaml'), 'utf8'), lock)
+    assert.deepEqual(readdirSync(external), ['lock.yaml'])
+  }
+})
+
+test('준비 파일을 커밋한 다른 판본은 설치 명령을 안내하지 않는다', (t) => {
+  const { git, diagnose, put } = buildFixture(t)
+  assert.match(diagnose().output, /^pnpm -C /m)
+  put('config/.bun-version', '1.5.0')
+  git('add', '--', 'config/.bun-version')
+  git('commit', '-qm', '별도 작업의 커밋')
+  const after = diagnose()
+  assert.equal(after.code, 2)
+  assert.match(after.output, /기준 커밋과 다릅니다/)
+  assert.doesNotMatch(after.output, /^pnpm -C /m)
+  assert.equal(git('status', '--porcelain'), '')
 })
